@@ -131,7 +131,9 @@ Fixed bug Z in the parser.
 
 ## Supported AI Providers
 
-The `--ai` flag and GitHub Action `ai` input accept any CLI command that reads from stdin and outputs text. The diff is piped to the command, and the output becomes the changelog entry.
+The `--ai` flag and GitHub Action `ai` input accept any CLI command that outputs changelog markdown. By default, changelogs pipes the prompt to stdin.
+
+For OpenAI chat completions (`openai api chat.completions.create ...`), changelogs injects the prompt as `-g user <prompt>` and extracts markdown from the JSON response.
 
 | Provider | Command | Required Secret | Install |
 |----------|---------|-----------------|---------|

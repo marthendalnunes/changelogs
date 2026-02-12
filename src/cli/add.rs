@@ -177,6 +177,75 @@ Rules:
 Git diff:
 {diff}"#;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AiCommandKind {
+    Generic,
+    OpenAiChatCompletions,
+}
+
+fn parse_ai_command(ai_command: &str) -> Result<(String, Vec<String>)> {
+    let parts = shell_words::split(ai_command)
+        .map_err(|err| anyhow::anyhow!("Invalid AI command: {}", err))?;
+
+    let (cmd, args) = parts
+        .split_first()
+        .ok_or_else(|| anyhow::anyhow!("Invalid AI command: command is empty"))?;
+
+    Ok((cmd.clone(), args.to_vec()))
+}
+
+fn detect_ai_command_kind(cmd: &str, args: &[String]) -> AiCommandKind {
+    if is_openai_chat_completions_command(cmd, args) {
+        AiCommandKind::OpenAiChatCompletions
+    } else {
+        AiCommandKind::Generic
+    }
+}
+
+fn is_openai_chat_completions_command(cmd: &str, args: &[String]) -> bool {
+    let cmd_name = std::path::Path::new(cmd)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(cmd);
+    let cmd_name_lower = cmd_name.to_ascii_lowercase();
+
+    let openai_cli = cmd_name_lower == "openai"
+        && contains_arg_sequence(args, &["api", "chat.completions.create"]);
+
+    let python_openai = cmd_name_lower.starts_with("python")
+        && contains_arg_sequence(args, &["-m", "openai", "api", "chat.completions.create"]);
+
+    openai_cli || python_openai
+}
+
+fn contains_arg_sequence(args: &[String], expected: &[&str]) -> bool {
+    if expected.is_empty() || args.len() < expected.len() {
+        return false;
+    }
+
+    args.windows(expected.len()).any(|window| {
+        window
+            .iter()
+            .zip(expected.iter())
+            .all(|(arg, expected)| arg == expected)
+    })
+}
+
+fn openai_needs_message_arg(args: &[String]) -> bool {
+    !args
+        .iter()
+        .any(|arg| arg == "-g" || arg == "--message" || arg.starts_with("--message="))
+}
+
+fn extract_openai_markdown(stdout: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(stdout).ok()?;
+
+    value
+        .pointer("/choices/0/message/content")
+        .and_then(|content| content.as_str())
+        .map(|content| content.to_string())
+}
+
 fn run_ai_generation(
     workspace: &Workspace,
     changelog_dir: &std::path::Path,
@@ -255,20 +324,36 @@ fn run_ai_generation(
         .replace("{packages}", &package_names)
         .replace("{diff}", &diff_to_use);
 
-    let parts: Vec<&str> = ai_command.split_whitespace().collect();
-    let (cmd, args) = parts
-        .split_first()
-        .ok_or_else(|| anyhow::anyhow!("Invalid AI command"))?;
+    let (cmd, args) = parse_ai_command(ai_command)?;
+    let command_kind = detect_ai_command_kind(&cmd, &args);
+    let mut final_args = args;
+    let pipe_prompt_to_stdin = match command_kind {
+        AiCommandKind::OpenAiChatCompletions => {
+            if openai_needs_message_arg(&final_args) {
+                final_args.push("-g".to_string());
+                final_args.push("user".to_string());
+                final_args.push(prompt.clone());
+            }
+            false
+        }
+        AiCommandKind::Generic => true,
+    };
 
-    let mut child = Command::new(cmd)
-        .args(args)
-        .stdin(Stdio::piped())
+    let mut child = Command::new(&cmd)
+        .args(&final_args)
+        .stdin(if pipe_prompt_to_stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(prompt.as_bytes())?;
+    if pipe_prompt_to_stdin {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(prompt.as_bytes())?;
+        }
     }
 
     let output = child.wait_with_output()?;
@@ -307,7 +392,11 @@ fn run_ai_generation(
         ));
     }
 
-    let response = String::from_utf8_lossy(&output.stdout).to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let response = match command_kind {
+        AiCommandKind::OpenAiChatCompletions => extract_openai_markdown(&stdout).unwrap_or(stdout),
+        AiCommandKind::Generic => stdout,
+    };
 
     let cleaned = response
         .trim()
@@ -394,4 +483,83 @@ fn detect_api_key_hint(ai_command: &str) -> String {
      In GitHub Actions, ensure the secret is configured in repository settings\n\
      and passed to the workflow step via the 'env' block."
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ai_command_preserves_quoted_args() {
+        let (cmd, args) =
+            parse_ai_command("openai api chat.completions.create -m \"gpt 4o\"").unwrap();
+
+        assert_eq!(cmd, "openai");
+        assert_eq!(args, vec!["api", "chat.completions.create", "-m", "gpt 4o"]);
+    }
+
+    #[test]
+    fn detect_openai_chat_completions_command() {
+        let args = vec!["api".to_string(), "chat.completions.create".to_string()];
+
+        assert_eq!(
+            detect_ai_command_kind("/usr/local/bin/openai", &args),
+            AiCommandKind::OpenAiChatCompletions
+        );
+    }
+
+    #[test]
+    fn detect_generic_command() {
+        let args = vec!["-p".to_string()];
+
+        assert_eq!(
+            detect_ai_command_kind("claude", &args),
+            AiCommandKind::Generic
+        );
+    }
+
+    #[test]
+    fn openai_needs_message_arg_true_when_absent() {
+        let args = vec![
+            "api".to_string(),
+            "chat.completions.create".to_string(),
+            "-m".to_string(),
+            "gpt-4o".to_string(),
+        ];
+
+        assert!(openai_needs_message_arg(&args));
+    }
+
+    #[test]
+    fn openai_needs_message_arg_false_when_present() {
+        let args = vec![
+            "api".to_string(),
+            "chat.completions.create".to_string(),
+            "-m".to_string(),
+            "gpt-4o".to_string(),
+            "-g".to_string(),
+            "user".to_string(),
+            "hello".to_string(),
+        ];
+
+        assert!(!openai_needs_message_arg(&args));
+    }
+
+    #[test]
+    fn extract_openai_markdown_from_json() {
+        let output =
+            r#"{"choices":[{"message":{"content":"---\nmy-crate: patch\n---\nFixed bug."}}]}"#;
+
+        assert_eq!(
+            extract_openai_markdown(output),
+            Some("---\nmy-crate: patch\n---\nFixed bug.".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_openai_markdown_returns_none_for_unexpected_shape() {
+        let output = r#"{"choices":[{"message":{"content":[{"type":"text","text":"hello"}]}}]}"#;
+
+        assert_eq!(extract_openai_markdown(output), None);
+    }
 }
